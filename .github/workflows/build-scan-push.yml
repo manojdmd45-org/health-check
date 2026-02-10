@@ -1,0 +1,189 @@
+name: Build, Scan & Push to GHCR
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-scan-push:
+    runs-on: self-hosted  # Uses your self-hosted runner in Kubernetes
+    
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+    
+    - name: Log in to GitHub Container Registry
+      uses: docker/login-action@v3
+      with:
+        registry: ${{ env.REGISTRY }}
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    
+    - name: Extract metadata (tags, labels)
+      id: meta
+      uses: docker/metadata-action@v5
+      with:
+        images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        tags: |
+          type=ref,event=branch
+          type=ref,event=pr
+          type=sha,prefix={{branch}}-
+          type=raw,value=latest,enable={{is_default_branch}}
+    
+    - name: Build Docker image
+      uses: docker/build-push-action@v5
+      with:
+        context: .
+        push: false
+        load: true
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+    
+    - name: Install Trivy
+      run: |
+        echo "📦 Installing Trivy security scanner..."
+        
+        # Download and install Trivy
+        wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | sudo apt-key add -
+        echo "deb https://aquasecurity.github.io/trivy-repo/deb $(lsb_release -sc) main" | sudo tee -a /etc/apt/sources.list.d/trivy.list
+        sudo apt-get update
+        sudo apt-get install -y trivy
+        
+        trivy --version
+    
+    - name: Run Trivy vulnerability scanner
+      run: |
+        echo "🔍 Scanning image for vulnerabilities..."
+        
+        # Get the first tag from metadata
+        IMAGE_TAG=$(echo "${{ steps.meta.outputs.tags }}" | head -n 1)
+        echo "Scanning image: $IMAGE_TAG"
+        
+        # Run Trivy scan with multiple output formats
+        trivy image \
+          --severity HIGH,CRITICAL \
+          --format table \
+          --output trivy-report.txt \
+          $IMAGE_TAG
+        
+        # Also generate JSON report for further processing
+        trivy image \
+          --severity HIGH,CRITICAL \
+          --format json \
+          --output trivy-report.json \
+          $IMAGE_TAG
+        
+        # Generate SARIF report for GitHub Security tab
+        trivy image \
+          --severity HIGH,CRITICAL \
+          --format sarif \
+          --output trivy-report.sarif \
+          $IMAGE_TAG
+        
+        echo "✅ Trivy scan completed!"
+    
+    - name: Display Trivy scan results
+      if: always()
+      run: |
+        echo "📊 Trivy Vulnerability Scan Results"
+        echo "===================================="
+        cat trivy-report.txt
+        
+        echo ""
+        echo "📈 Summary Statistics:"
+        jq -r '.Results[] | select(.Vulnerabilities) | .Vulnerabilities | group_by(.Severity) | map({Severity: .[0].Severity, Count: length}) | .[]' trivy-report.json || echo "No vulnerabilities found"
+    
+    - name: Upload Trivy scan results
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: trivy-scan-results
+        path: |
+          trivy-report.txt
+          trivy-report.json
+          trivy-report.sarif
+        retention-days: 30
+    
+    - name: Upload Trivy results to GitHub Security
+      uses: github/codeql-action/upload-sarif@v3
+      if: always()
+      with:
+        sarif_file: trivy-report.sarif
+    
+    - name: Check vulnerability threshold
+      run: |
+        echo "🔐 Checking vulnerability threshold..."
+        
+        # Count CRITICAL vulnerabilities
+        CRITICAL_COUNT=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="CRITICAL")] | length' trivy-report.json)
+        HIGH_COUNT=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="HIGH")] | length' trivy-report.json)
+        
+        echo "Found $CRITICAL_COUNT CRITICAL vulnerabilities"
+        echo "Found $HIGH_COUNT HIGH vulnerabilities"
+        
+        # Fail if CRITICAL vulnerabilities found (you can adjust this threshold)
+        if [ "$CRITICAL_COUNT" -gt 0 ]; then
+          echo "❌ Build failed: $CRITICAL_COUNT CRITICAL vulnerabilities found!"
+          echo "Please fix critical vulnerabilities before pushing to registry."
+          exit 1
+        fi
+        
+        echo "✅ Vulnerability check passed!"
+    
+    - name: Push Docker image to GHCR
+      if: success()
+      uses: docker/build-push-action@v5
+      with:
+        context: .
+        push: true
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+    
+    - name: Generate build summary
+      if: always()
+      run: |
+        echo "## 🚀 Build Summary" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Image:** \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}\`" >> $GITHUB_STEP_SUMMARY
+        echo "**Tags:**" >> $GITHUB_STEP_SUMMARY
+        echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+        echo "${{ steps.meta.outputs.tags }}" >> $GITHUB_STEP_SUMMARY
+        echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "### 🔍 Security Scan Results" >> $GITHUB_STEP_SUMMARY
+        
+        if [ -f trivy-report.json ]; then
+          CRITICAL=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="CRITICAL")] | length' trivy-report.json)
+          HIGH=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="HIGH")] | length' trivy-report.json)
+          MEDIUM=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="MEDIUM")] | length' trivy-report.json)
+          LOW=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="LOW")] | length' trivy-report.json)
+          
+          echo "| Severity | Count |" >> $GITHUB_STEP_SUMMARY
+          echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| 🔴 CRITICAL | $CRITICAL |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🟠 HIGH | $HIGH |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🟡 MEDIUM | $MEDIUM |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🟢 LOW | $LOW |" >> $GITHUB_STEP_SUMMARY
+        fi
+        
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "✅ **Status:** ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
