@@ -1,11 +1,13 @@
 name: Build, Scan & Push to GHCR
 
 on:
-  push:
-    branches: [ main, develop ]
-  pull_request:
-    branches: [ main ]
-  workflow_dispatch:
+  # Disabled auto-triggers during workshop setup
+  # push:
+  #   branches: [ main, develop ]
+  # pull_request:
+  #   branches: [ main ]
+  
+  workflow_dispatch:  # Manual trigger only - students run this when ready!
 
 env:
   REGISTRY: ghcr.io
