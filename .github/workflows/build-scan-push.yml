@@ -15,7 +15,8 @@ env:
 
 jobs:
   build-scan-push:
-    runs-on: self-hosted  # Uses your self-hosted runner in Kubernetes
+    runs-on: 
+      group: Default  # This is the runner group name - works with ARC runner scale sets
     
     permissions:
       contents: read
